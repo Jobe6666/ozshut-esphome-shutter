@@ -1,0 +1,20 @@
+# ESPHome build output
+.esphome/
+esphome/.esphome/
+*.bin
+
+# Secrets (copy secrets.yaml.example -> secrets.yaml and fill in)
+secrets.yaml
+esphome/secrets.yaml
+
+# Raw RF captures — they encode the remote's serial; keep them local
+captures/*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pkl
+
+# OS
+.DS_Store
+Thumbs.db

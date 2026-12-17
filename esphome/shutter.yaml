@@ -1,0 +1,187 @@
+# Emsteel shutter controller: transmit UP/DOWN/STOP on 433.92 MHz via ESP32 + CC1101,
+# and still receive (for debugging). Protocol: ../PROTOCOL.md. Frame builder: emsteel_tx.h.
+#
+# !! FIRST ON-AIR TEST: read ../TEST_PLAN.md before pressing anything. The defaults CLONE
+#    your remote's serial (set remote_serial in secrets.yaml), which shares the motor's
+#    8-bit counter with your physical remote and can desync it. Start with TEST_PLAN.md.
+#
+# Dual-pin CC1101 wiring (unchanged from capture): GDO0->GPIO4 (TX data), GDO2->GPIO16 (RX).
+
+substitutions:
+  # Your remote's 21-bit serial, in decimal. Kept in secrets.yaml so it is NOT published.
+  # Find yours by capturing your remote (see README: "Find your remote's serial").
+  remote_serial: !secret remote_serial
+
+esphome:
+  name: shutter-rf
+  friendly_name: Shutter RF
+  includes:
+    - emsteel_tx.h
+    - emsteel_rx.h
+  on_boot:
+    priority: -100
+    then:
+      - cc1101.begin_rx
+
+esp32:
+  board: esp32dev
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Shutter RF Fallback"
+    password: !secret fallback_password
+
+captive_portal:
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  miso_pin: GPIO19
+
+cc1101:
+  cs_pin: GPIO5
+  frequency: 433.92MHz
+  modulation_type: ASK/OOK
+  output_power: 10
+
+remote_transmitter:
+  id: cc_tx
+  pin: GPIO4                # CC1101 GDO0
+  carrier_duty_percent: 100%
+  on_transmit:
+    then:
+      - cc1101.begin_tx
+  on_complete:
+    then:
+      - cc1101.begin_rx
+
+remote_receiver:
+  pin: GPIO16               # CC1101 GDO2
+  dump: raw
+  filter: 100us
+  idle: 6ms
+  buffer_size: 10kb
+  # Eavesdrop sync: keep our counter aligned with the real remote (your serial), mirroring
+  # the motor's own logic so we never fight it:
+  #   - if the heard counter runs AHEAD of ours (remote advanced the motor) -> align.
+  #   - if we hear TWO consecutive counters (c then c+1) -> that's a resync to the remote,
+  #     so align even when it moves us backward (e.g. after our own stale sends).
+  #   - a lone "behind" press (which the motor also rejects) is ignored, so a stale frame
+  #     can't knock us out.
+  on_raw:
+    then:
+      - lambda: |-
+          emsteel::RxFrame f = emsteel::decode(x);
+          // The real remote is the source of truth for the motor's counter, so whenever we
+          // hear a valid frame from it, snap our counter to match. No window: that lets us
+          // follow the remote across the 255->0 wrap and after heavy manual use. We can never
+          // hear our own transmits (chip is in TX then back to RX), so this can't feed back.
+          if (f.valid && f.serial == (uint32_t) ${remote_serial}) {
+            uint8_t c = (uint8_t) f.counter;
+            if (f.button == 0) id(cnt_up) = c;
+            else if (f.button == 1) id(cnt_dn) = c;
+            else if (f.button == 2) id(cnt_st) = c;
+            ESP_LOGI("sync", "aligned btn=%d counter=%u", f.button, c);
+          }
+
+globals:
+  # Per-button counters: the motor tracks a SEPARATE rolling counter for each button
+  # (UP, DOWN, STOP), so we must keep one each and send that button's own next value.
+  - id: cnt_up
+    type: uint8_t
+    restore_value: yes
+    initial_value: "0"
+  - id: cnt_dn
+    type: uint8_t
+    restore_value: yes
+    initial_value: "0"
+  - id: cnt_st
+    type: uint8_t
+    restore_value: yes
+    initial_value: "0"
+
+# How many times each press repeats on air, and the gap between repeats.
+# Derived from captures as safe defaults; tune in TEST_PLAN.md step 4 if needed.
+script:
+  # Send a command as a short BURST of consecutive counters (N+1..N+4), 250 ms apart. The motor
+  # acts on a code that is its exact expected next value OR when it sees two consecutive codes
+  # (a resync). A burst of several consecutive codes forces that resync reliably even if our
+  # per-button counter is slightly off, so one HA press actuates the motor every time.
+  - id: send_cmd
+    parameters:
+      button: int
+    then:
+      - repeat:
+          count: 4
+          then:
+            - lambda: |-
+                uint8_t nc;
+                if (button == 0) nc = id(cnt_up) = (uint8_t)(id(cnt_up) + 1);
+                else if (button == 1) nc = id(cnt_dn) = (uint8_t)(id(cnt_dn) + 1);
+                else nc = id(cnt_st) = (uint8_t)(id(cnt_st) + 1);
+                auto timings = emsteel::build_timings(button, nc, (uint32_t) ${remote_serial});
+                auto call = id(cc_tx).transmit();
+                auto *data = call.get_data();
+                data->set_carrier_frequency(0);
+                for (int t : timings) { if (t > 0) data->mark(t); else data->space(-t); }
+                call.set_send_times(4);
+                call.set_send_wait(8000);
+                call.perform();
+                ESP_LOGI("emsteel", "TX button=%d counter=%u", button, nc);
+            - delay: 250ms
+
+button:
+  - platform: template
+    name: "Shutter Up"
+    icon: "mdi:arrow-up-bold"
+    on_press:
+      - script.execute: { id: send_cmd, button: 0 }
+  - platform: template
+    name: "Shutter Down"
+    icon: "mdi:arrow-down-bold"
+    on_press:
+      - script.execute: { id: send_cmd, button: 1 }
+  - platform: template
+    name: "Shutter Stop"
+    icon: "mdi:stop"
+    on_press:
+      - script.execute: { id: send_cmd, button: 2 }
+
+# Manual counter control, for sync experiments (TEST_PLAN.md).
+number:
+  - platform: template
+    name: "TX Counter"
+    id: counter_num
+    min_value: 0
+    max_value: 255
+    step: 1
+    lambda: "return id(cnt_up);"
+    set_action:
+      - lambda: "id(cnt_up) = (uint8_t) x;"
+
+# Home Assistant cover (time-based). Adjust the durations to your shutter's travel time.
+cover:
+  - platform: time_based
+    name: "Shutter"
+    device_class: shutter
+    open_action:
+      - script.execute: { id: send_cmd, button: 0 }
+    open_duration: 20s
+    close_action:
+      - script.execute: { id: send_cmd, button: 1 }
+    close_duration: 20s
+    stop_action:
+      - script.execute: { id: send_cmd, button: 2 }

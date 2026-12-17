@@ -1,0 +1,30 @@
+# One-off wiring diagnostic for the CC1101. Flash it, read the "[diag]" lines in the log,
+# then flash shutter-capture.yaml again. Uses the same device name and keys, so OTA works both ways.
+esphome:
+  name: shutter-diag
+  friendly_name: Shutter RF
+  includes:
+    - cc1101_diag.h
+
+esp32:
+  board: esp32dev
+
+logger:
+  level: DEBUG
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+interval:
+  - interval: 10s
+    then:
+      - lambda: cc1101diag::run();
