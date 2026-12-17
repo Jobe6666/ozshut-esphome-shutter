@@ -167,3 +167,7 @@ re-render. ~84 × 73 × 40 mm with the defaults.
 Use only on **your own** OzShut shutters. This transmits on 433.92 MHz — comply with your local RF
 regulations. The protocol here was reverse-engineered for interoperability with equipment the
 author owns; no remote identity or credentials are included — you supply your own.
+
+## License
+
+[MIT](LICENSE).
