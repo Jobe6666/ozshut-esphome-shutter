@@ -1,6 +1,12 @@
 # Emsteel shutter controller: transmit UP/DOWN/STOP on 433.92 MHz via ESP32 + CC1101,
 # and still receive (for debugging). Protocol: ../PROTOCOL.md. Frame builder: emsteel_tx.h.
 #
+# MULTI-SHUTTER: one unit can drive several shutters on the same 433.92 MHz Enjoy R4 system.
+# Each shutter is a "channel" = one remote serial + its own per-button counters. Channel 1 is
+# active; channel 2 is a ready-to-enable template (see "ADD A SECOND SHUTTER" below). The one
+# radio transmits one frame at a time, which is fine — presses are milliseconds apart. A single
+# unit must be in RF range of every motor it drives AND able to hear each remote (for sync).
+#
 # !! FIRST ON-AIR TEST: read ../TEST_PLAN.md before pressing anything. The defaults CLONE
 #    your remote's serial (set remote_serial in secrets.yaml), which shares the motor's
 #    8-bit counter with your physical remote and can desync it. Start with TEST_PLAN.md.
@@ -8,9 +14,10 @@
 # Dual-pin CC1101 wiring (unchanged from capture): GDO0->GPIO4 (TX data), GDO2->GPIO16 (RX).
 
 substitutions:
-  # Your remote's 21-bit serial, in decimal. Kept in secrets.yaml so it is NOT published.
-  # Find yours by capturing your remote (see README: "Find your remote's serial").
-  remote_serial: !secret remote_serial
+  # Each shutter's 21-bit remote serial, in decimal. Kept in secrets.yaml so they are NOT
+  # published. Find a serial by capturing that remote (see README: "Find your remote's serial").
+  remote_serial_1: !secret remote_serial      # shutter 1 (your existing remote)
+  remote_serial_2: !secret remote_serial_2    # shutter 2 ("0" until you add a second remote)
 
 esphome:
   name: shutter-rf
@@ -74,65 +81,69 @@ remote_receiver:
   filter: 100us
   idle: 6ms
   buffer_size: 10kb
-  # Eavesdrop sync: keep our counter aligned with the real remote (your serial), mirroring
-  # the motor's own logic so we never fight it:
-  #   - if the heard counter runs AHEAD of ours (remote advanced the motor) -> align.
-  #   - if we hear TWO consecutive counters (c then c+1) -> that's a resync to the remote,
-  #     so align even when it moves us backward (e.g. after our own stale sends).
-  #   - a lone "behind" press (which the motor also rejects) is ignored, so a stale frame
-  #     can't knock us out.
+  # Eavesdrop sync: keep each channel's counter aligned with its real remote, mirroring the
+  # motor's own logic so we never fight it. The remote is the source of truth, so whenever we
+  # hear a valid frame we snap that channel's counter to match (no window: this follows the
+  # 255->0 wrap and heavy manual use). We can never hear our own transmits (chip is in TX then
+  # back to RX), so this can't feed back. Frames are routed to a channel by their serial.
   on_raw:
     then:
       - lambda: |-
           emsteel::RxFrame f = emsteel::decode(x);
-          // The real remote is the source of truth for the motor's counter, so whenever we
-          // hear a valid frame from it, snap our counter to match. No window: that lets us
-          // follow the remote across the 255->0 wrap and after heavy manual use. We can never
-          // hear our own transmits (chip is in TX then back to RX), so this can't feed back.
-          if (f.valid && f.serial == (uint32_t) ${remote_serial}) {
-            uint8_t c = (uint8_t) f.counter;
+          if (!f.valid) return;
+          uint8_t c = (uint8_t) f.counter;
+          if (f.serial == (uint32_t) ${remote_serial_1}) {
             if (f.button == 0) id(cnt_up) = c;
             else if (f.button == 1) id(cnt_dn) = c;
             else if (f.button == 2) id(cnt_st) = c;
-            ESP_LOGI("sync", "aligned btn=%d counter=%u", f.button, c);
+            ESP_LOGI("sync", "ch1 aligned btn=%d counter=%u", f.button, c);
+          } else if (f.serial == (uint32_t) ${remote_serial_2}) {
+            if (f.button == 0) id(c2_up) = c;
+            else if (f.button == 1) id(c2_dn) = c;
+            else if (f.button == 2) id(c2_st) = c;
+            ESP_LOGI("sync", "ch2 aligned btn=%d counter=%u", f.button, c);
           }
 
 globals:
   # Per-button counters: the motor tracks a SEPARATE rolling counter for each button
-  # (UP, DOWN, STOP), so we must keep one each and send that button's own next value.
-  - id: cnt_up
-    type: uint8_t
-    restore_value: yes
-    initial_value: "0"
-  - id: cnt_dn
-    type: uint8_t
-    restore_value: yes
-    initial_value: "0"
-  - id: cnt_st
-    type: uint8_t
-    restore_value: yes
-    initial_value: "0"
+  # (UP, DOWN, STOP), so we keep one each, PER CHANNEL, and send that button's next value.
+  # Channel 1:
+  - { id: cnt_up, type: uint8_t, restore_value: yes, initial_value: "0" }
+  - { id: cnt_dn, type: uint8_t, restore_value: yes, initial_value: "0" }
+  - { id: cnt_st, type: uint8_t, restore_value: yes, initial_value: "0" }
+  # Channel 2:
+  - { id: c2_up, type: uint8_t, restore_value: yes, initial_value: "0" }
+  - { id: c2_dn, type: uint8_t, restore_value: yes, initial_value: "0" }
+  - { id: c2_st, type: uint8_t, restore_value: yes, initial_value: "0" }
 
-# How many times each press repeats on air, and the gap between repeats.
-# Derived from captures as safe defaults; tune in TEST_PLAN.md step 4 if needed.
 script:
   # Send a command as a short BURST of consecutive counters (N+1..N+4), 250 ms apart. The motor
   # acts on a code that is its exact expected next value OR when it sees two consecutive codes
   # (a resync). A burst of several consecutive codes forces that resync reliably even if our
   # per-button counter is slightly off, so one HA press actuates the motor every time.
+  #   channel: 1 or 2 (which shutter)      button: 0=UP, 1=DOWN, 2=STOP
   - id: send_cmd
     parameters:
+      channel: int
       button: int
     then:
       - repeat:
           count: 4
           then:
             - lambda: |-
+                uint32_t serial = (channel == 2) ? (uint32_t) ${remote_serial_2}
+                                                 : (uint32_t) ${remote_serial_1};
                 uint8_t nc;
-                if (button == 0) nc = id(cnt_up) = (uint8_t)(id(cnt_up) + 1);
-                else if (button == 1) nc = id(cnt_dn) = (uint8_t)(id(cnt_dn) + 1);
-                else nc = id(cnt_st) = (uint8_t)(id(cnt_st) + 1);
-                auto timings = emsteel::build_timings(button, nc, (uint32_t) ${remote_serial});
+                if (channel == 2) {
+                  if (button == 0)      nc = id(c2_up) = (uint8_t)(id(c2_up) + 1);
+                  else if (button == 1) nc = id(c2_dn) = (uint8_t)(id(c2_dn) + 1);
+                  else                  nc = id(c2_st) = (uint8_t)(id(c2_st) + 1);
+                } else {
+                  if (button == 0)      nc = id(cnt_up) = (uint8_t)(id(cnt_up) + 1);
+                  else if (button == 1) nc = id(cnt_dn) = (uint8_t)(id(cnt_dn) + 1);
+                  else                  nc = id(cnt_st) = (uint8_t)(id(cnt_st) + 1);
+                }
+                auto timings = emsteel::build_timings(button, nc, serial);
                 auto call = id(cc_tx).transmit();
                 auto *data = call.get_data();
                 data->set_carrier_frequency(0);
@@ -140,48 +151,71 @@ script:
                 call.set_send_times(4);
                 call.set_send_wait(8000);
                 call.perform();
-                ESP_LOGI("emsteel", "TX button=%d counter=%u", button, nc);
+                ESP_LOGI("emsteel", "TX ch=%d button=%d counter=%u", channel, button, nc);
             - delay: 250ms
 
+# ============================ Shutter 1 (active) ============================
 button:
   - platform: template
     name: "Shutter Up"
     icon: "mdi:arrow-up-bold"
     on_press:
-      - script.execute: { id: send_cmd, button: 0 }
+      - script.execute: { id: send_cmd, channel: 1, button: 0 }
   - platform: template
     name: "Shutter Down"
     icon: "mdi:arrow-down-bold"
     on_press:
-      - script.execute: { id: send_cmd, button: 1 }
+      - script.execute: { id: send_cmd, channel: 1, button: 1 }
   - platform: template
     name: "Shutter Stop"
     icon: "mdi:stop"
     on_press:
-      - script.execute: { id: send_cmd, button: 2 }
+      - script.execute: { id: send_cmd, channel: 1, button: 2 }
 
-# Manual counter control, for sync experiments (TEST_PLAN.md).
-number:
-  - platform: template
-    name: "TX Counter"
-    id: counter_num
-    min_value: 0
-    max_value: 255
-    step: 1
-    lambda: "return id(cnt_up);"
-    set_action:
-      - lambda: "id(cnt_up) = (uint8_t) x;"
+  # ===================== ADD A SECOND SHUTTER (channel 2) =====================
+  # 1. Capture the second remote (~3 STOP presses) and get its serial (README).
+  # 2. Put it in secrets.yaml as:   remote_serial_2: "<that serial>"
+  # 3. Uncomment the three buttons and the cover block below, then re-flash.
+  #
+  # - platform: template
+  #   name: "Shutter 2 Up"
+  #   icon: "mdi:arrow-up-bold"
+  #   on_press:
+  #     - script.execute: { id: send_cmd, channel: 2, button: 0 }
+  # - platform: template
+  #   name: "Shutter 2 Down"
+  #   icon: "mdi:arrow-down-bold"
+  #   on_press:
+  #     - script.execute: { id: send_cmd, channel: 2, button: 1 }
+  # - platform: template
+  #   name: "Shutter 2 Stop"
+  #   icon: "mdi:stop"
+  #   on_press:
+  #     - script.execute: { id: send_cmd, channel: 2, button: 2 }
 
-# Home Assistant cover (time-based). Adjust the durations to your shutter's travel time.
+# Home Assistant covers (time-based). Set the durations to each shutter's real travel time.
 cover:
   - platform: time_based
     name: "Shutter"
     device_class: shutter
     open_action:
-      - script.execute: { id: send_cmd, button: 0 }
+      - script.execute: { id: send_cmd, channel: 1, button: 0 }
     open_duration: 20s
     close_action:
-      - script.execute: { id: send_cmd, button: 1 }
+      - script.execute: { id: send_cmd, channel: 1, button: 1 }
     close_duration: 20s
     stop_action:
-      - script.execute: { id: send_cmd, button: 2 }
+      - script.execute: { id: send_cmd, channel: 1, button: 2 }
+
+  # Shutter 2 cover — uncomment together with the channel-2 buttons above.
+  # - platform: time_based
+  #   name: "Shutter 2"
+  #   device_class: shutter
+  #   open_action:
+  #     - script.execute: { id: send_cmd, channel: 2, button: 0 }
+  #   open_duration: 20s
+  #   close_action:
+  #     - script.execute: { id: send_cmd, channel: 2, button: 1 }
+  #   close_duration: 20s
+  #   stop_action:
+  #     - script.execute: { id: send_cmd, channel: 2, button: 2 }

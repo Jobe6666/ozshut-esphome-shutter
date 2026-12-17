@@ -135,6 +135,23 @@ cover entity.
 
 ---
 
+## Multiple shutters from one unit
+
+One ESP + CC1101 can drive several shutters on the same 433.92 MHz Enjoy R4 system — each is a
+**channel** (one remote serial + its own per-button counters). `shutter.yaml` ships with channel 1
+active and channel 2 as a ready-to-enable commented block. To add a second shutter:
+
+1. Capture the second remote (~3 **STOP** presses — doesn't move the shutter) and get its serial.
+2. Put it in `secrets.yaml` as `remote_serial_2: "<serial>"`.
+3. Uncomment the channel-2 buttons and cover block in `shutter.yaml`, then re-flash.
+
+The single radio transmits one frame at a time (presses are milliseconds apart, so that's fine).
+The only real limit is **RF range**: one unit must be close enough to reach every motor *and* hear
+every remote. Shutters at opposite ends of a house may need a second unit — for coverage, not
+capability. Add more channels by copying the pattern.
+
+---
+
 ## 3D-printed case
 
 [`case/`](case/) has a parametric OpenSCAD design plus ready-to-print STLs (base + friction-fit
